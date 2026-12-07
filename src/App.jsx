@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import {
-  fetchTodaysGames, nbaComUrl, youtubeUrl, excitementCue, getTeamColor,
+  fetchSeasonGames, nbaComUrl, youtubeUrl, excitementCue, getTeamColor,
   istDateKey, istTime, istLongDate, youtubeDateLabel,
+  formatCalendarTrigger, formatMonthYear, parseDateKeyParts,
 } from './nba.js'
 
 // The 6 watch modes. Lower-section tags live in localStorage; untagged games
@@ -29,6 +30,9 @@ const LOWER_SECTIONS = ALL_SECTIONS.filter((s) => s !== 'All Games')
 // 1-click watch-mode pills on each card, in section order + Watched last.
 export const CARD_PILL_ORDER = [...SECTION_ORDER, 'Watched']
 
+const PAGE_SIZE_ALL_DATES = 60
+const WEEKDAYS = ['SUN', 'MON', 'TUE', 'WED', 'THU', 'FRI', 'SAT']
+
 function sectionSlug(name) {
   return `section-${name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '')}`
 }
@@ -37,10 +41,10 @@ function sectionSlug(name) {
 // Tags live in their OWN map, keyed by gameId, completely separate from
 // the cached game data, so a data refresh can never overwrite a tag.
 const LS = {
-  tags: 'nba-triage-tags-v1',         // { [gameId]: tag }
-  revealed: 'nba-triage-revealed-v1', // { [gameId]: true }
-  spoiler: 'nba-triage-spoiler-v1',   // boolean, default true (ON)
-  games: 'nba-triage-games-v1',       // { [gameId]: game } — multi-day backlog cache
+  tags: 'nba-triage-tags-v1',           // { [gameId]: tag }
+  revealed: 'nba-triage-revealed-v1',   // { [gameId]: true }
+  spoiler: 'nba-triage-spoiler-v1',     // boolean, default true (ON)
+  games: 'nba-triage-games-v1',         // { [gameId]: game } — full season cache
   lastSync: 'nba-triage-last-sync-v1',
   collapsed: 'nba-triage-collapsed-v1', // { [section]: true } — UI only
 }
@@ -85,15 +89,17 @@ function loadCollapsed() {
 }
 
 export default function App() {
+  const todayIst = useMemo(() => istDateKey(new Date().toISOString()), [])
   const [gamesById, setGamesById] = useState(() => load(LS.games, {}))
   const [tags, setTags] = useState(() => loadTags())
   // Spoiler-Free defaults to ON on initial load (no stored value -> true),
   // and the toggle state is saved to localStorage.
   const [spoilerFree, setSpoilerFree] = useState(() => load(LS.spoiler, true))
   const [revealed, setRevealed] = useState(() => load(LS.revealed, {}))
-  const [dateFilter, setDateFilter] = useState('All')
+  const [dateFilter, setDateFilter] = useState(() => istDateKey(new Date().toISOString()))
   const [collapsed, setCollapsed] = useState(() => loadCollapsed())
-  const [loading, setLoading] = useState(false)
+  const [visibleLimits, setVisibleLimits] = useState({})
+  const [isRefreshing, setIsRefreshing] = useState(false)
   const [error, setError] = useState('')
   const [lastSync, setLastSync] = useState(() => load(LS.lastSync, null))
   const [activeSection, setActiveSection] = useState(ALL_SECTIONS[0])
@@ -117,14 +123,21 @@ export default function App() {
   useEffect(() => save(LS.collapsed, collapsed), [collapsed])
 
   const refresh = useCallback(async () => {
-    setLoading(true)
+    setIsRefreshing(true)
     setError('')
     try {
-      const fresh = await fetchTodaysGames()
-      // Upsert by gameId only. Tags/reveals live in separate maps and are
-      // untouched here, so they survive every refresh.
+      const fresh = await fetchSeasonGames()
+      const hasNbaFeed = fresh.some((g) => g.source === 'nba')
+      // Upsert by gameId only so scheduled games update in place with final
+      // scores without duplicating entries. Tags/reveals live in separate maps
+      // and survive every refresh.
       setGamesById((prev) => {
         const next = { ...prev }
+        if (hasNbaFeed) {
+          for (const id of Object.keys(next)) {
+            if (id.startsWith('espn-')) delete next[id]
+          }
+        }
         for (const g of fresh) next[g.gameId] = g
         return next
       })
@@ -133,11 +146,14 @@ export default function App() {
       setError('Could not load games. Check your connection and try Refresh again.')
       console.error(e)
     } finally {
-      setLoading(false)
+      setIsRefreshing(false)
     }
   }, [])
 
   useEffect(() => { refresh() }, [refresh])
+
+  // Reset per-section pagination whenever date filter changes.
+  useEffect(() => { setVisibleLimits({}) }, [dateFilter])
 
   const games = useMemo(
     () => Object.values(gamesById).sort((a, b) => new Date(a.tipoffUtc || 0) - new Date(b.tipoffUtc || 0)),
@@ -162,10 +178,21 @@ export default function App() {
     })
   }, [])
 
-  const dates = useMemo(() => {
-    const set = [...new Set(games.map((g) => istDateKey(g.tipoffUtc)))]
-    return set.sort().reverse()
+  const gamesCountByDate = useMemo(() => {
+    const counts = {}
+    for (const g of games) {
+      const key = istDateKey(g.tipoffUtc)
+      if (key && key !== 'unknown') {
+        counts[key] = (counts[key] || 0) + 1
+      }
+    }
+    return counts
   }, [games])
+
+  const sortedDates = useMemo(
+    () => Object.keys(gamesCountByDate).sort(),
+    [gamesCountByDate],
+  )
 
   const filtered = useMemo(
     () =>
@@ -292,7 +319,7 @@ export default function App() {
   useLayoutEffect(() => {
     measureStepperGeometry()
     syncScrollStepper()
-  }, [measureStepperGeometry, syncScrollStepper, games.length, dateFilter, collapsed, tags])
+  }, [measureStepperGeometry, syncScrollStepper, games.length, dateFilter, collapsed, tags, visibleLimits])
 
   useEffect(() => {
     let rafId = 0
@@ -388,6 +415,14 @@ export default function App() {
     const sectionGames = sectionGamesMap[section] || []
     const open = !collapsed[section]
     const isWatched = section === 'Watched'
+    const limit =
+      dateFilter === 'All'
+        ? visibleLimits[section] || PAGE_SIZE_ALL_DATES
+        : sectionGames.length
+    const shownGames =
+      sectionGames.length > limit ? sectionGames.slice(0, limit) : sectionGames
+    const remaining = sectionGames.length - shownGames.length
+
     return (
       <section
         key={section}
@@ -404,15 +439,33 @@ export default function App() {
         <div className={`section-body ${open ? 'open' : ''}`}>
           <div className="section-inner">
             {sectionGames.length > 0 ? (
-              <div className="grid">
-                {sectionGames.map((g, i) => renderCard(g, i))}
-              </div>
+              <>
+                <div className="grid">
+                  {shownGames.map((g, i) => renderCard(g, i))}
+                </div>
+                {remaining > 0 && (
+                  <div className="load-more-row">
+                    <button
+                      type="button"
+                      className="load-more-btn"
+                      onClick={() =>
+                        setVisibleLimits((prev) => ({
+                          ...prev,
+                          [section]: limit + PAGE_SIZE_ALL_DATES,
+                        }))
+                      }
+                    >
+                      Show more games ({shownGames.length} of {sectionGames.length})
+                    </button>
+                  </div>
+                )}
+              </>
             ) : (
               <div className="empty-card glass">
                 <span className="empty-card-title">No games in {section}</span>
                 <span className="empty-card-sub">
                   {dateFilter !== 'All'
-                    ? `No games in ${section} for ${dateFilter} — switch to All dates or tag a game.`
+                    ? `No games in ${section} for ${dateFilter} — switch to All Dates or pick another date.`
                     : 'Use the watch-mode pills on any game card to move it here.'}
                 </span>
               </div>
@@ -481,45 +534,376 @@ export default function App() {
               />
               <span>Spoiler-Free Mode</span>
             </label>
-            <button className={`refresh ${loading ? 'is-loading' : ''}`} onClick={refresh} disabled={loading}>
+            <button
+              className={`refresh ${isRefreshing ? 'is-loading' : ''}`}
+              onClick={refresh}
+              disabled={isRefreshing}
+            >
               <span className="refresh-icon" aria-hidden="true">↻</span>
-              {loading ? 'Refreshing…' : 'Refresh Games'}
+              {isRefreshing ? 'Syncing...' : 'Refresh Games'}
             </button>
           </div>
         </header>
 
-        {dates.length > 0 && (
-          <div className="date-filters" aria-label="Filter by date">
-            <div className="pill-row">
-              {['All', ...dates].map((d) => (
-                <button
-                  key={d}
-                  className={`pill date ${dateFilter === d ? 'on' : ''}`}
-                  onClick={() => setDateFilter(d)}
-                >
-                  {d === 'All' ? 'All dates' : d}
-                </button>
-              ))}
-            </div>
-          </div>
-        )}
+        <CalendarControlBar
+          dateFilter={dateFilter}
+          todayIst={todayIst}
+          gamesCountByDate={gamesCountByDate}
+          sortedDates={sortedDates}
+          onSelectDate={setDateFilter}
+        />
 
         {error && <p className="error">{error}</p>}
-        {!loading && !games.length && !error && (
-          <p className="empty">No games loaded yet. Hit Refresh Games to pull today's slate.</p>
+        {!isRefreshing && !games.length && !error && (
+          <p className="empty">No games loaded yet. Hit Refresh Games to pull the NBA season schedule.</p>
         )}
 
-        <main className="sections">
-          {SECTION_ORDER.map((section) => renderSection(section))}
-          {renderSection('Watched')}
-        </main>
+        <div className="games-stage">
+          <main className="sections">
+            {SECTION_ORDER.map((section) => renderSection(section))}
+            {renderSection('Watched')}
+          </main>
+
+          <div
+            className={`sync-overlay ${isRefreshing ? 'is-visible' : ''}`}
+            role="status"
+            aria-live="polite"
+            aria-hidden={!isRefreshing}
+          >
+            <div className="sync-loader-card">
+              <div className="bball-stage">
+                <div className="bball-bounce">
+                  <BasketballLoaderSvg />
+                </div>
+                <div className="bball-shadow" aria-hidden="true" />
+              </div>
+              <p className="sync-loader-text">Syncing NBA Games &amp; Highlights...</p>
+            </div>
+          </div>
+        </div>
 
         <footer className="foot">
           Tags, reveals and spoiler preference are saved in your browser (localStorage) and survive refreshes.
-          Data: NBA.com public live scoreboard feed via /api/games.
+          Data: NBA.com full-season schedule &amp; live scoreboard via /api/games.
         </footer>
       </div>
     </>
+  )
+}
+
+function BasketballLoaderSvg() {
+  return (
+    <svg
+      className="bball-svg"
+      width="72"
+      height="72"
+      viewBox="0 0 72 72"
+      fill="none"
+      xmlns="http://www.w3.org/2000/svg"
+      aria-hidden="true"
+    >
+      <defs>
+        <radialGradient id="courtBallGrad" cx="34%" cy="28%" r="72%">
+          <stop offset="0%" stopColor="#ffb36e" />
+          <stop offset="38%" stopColor="#ff7a1a" />
+          <stop offset="82%" stopColor="#d95708" />
+          <stop offset="100%" stopColor="#8c2e04" />
+        </radialGradient>
+        <clipPath id="courtBallClip">
+          <circle cx="36" cy="36" r="33" />
+        </clipPath>
+      </defs>
+
+      <circle cx="36" cy="36" r="33" fill="url(#courtBallGrad)" />
+
+      {/* Stationary top-left glossy highlight */}
+      <ellipse
+        cx="26"
+        cy="21"
+        rx="11"
+        ry="6"
+        transform="rotate(-26 26 21)"
+        fill="rgba(255, 244, 230, 0.28)"
+      />
+
+      {/* Spinning #1a120e seams clipped cleanly to the sphere */}
+      <g clipPath="url(#courtBallClip)">
+        <g className="bball-seams" stroke="#1a120e" strokeWidth="2.4" strokeLinecap="round" fill="none">
+          <line x1="36" y1="2" x2="36" y2="70" />
+          <line x1="2" y1="36" x2="70" y2="36" />
+          <path d="M 14 9 C 26 24, 26 48, 14 63" />
+          <path d="M 58 9 C 46 24, 46 48, 58 63" />
+        </g>
+      </g>
+
+      <circle cx="36" cy="36" r="33" stroke="#1a120e" strokeWidth="2.2" fill="none" />
+    </svg>
+  )
+}
+
+function CalendarControlBar({
+  dateFilter,
+  todayIst,
+  gamesCountByDate,
+  sortedDates,
+  onSelectDate,
+}) {
+  const [open, setOpen] = useState(false)
+  const lastDateRef = useRef(todayIst)
+  const rootRef = useRef(null)
+
+  const anchorParts = useMemo(
+    () => parseDateKeyParts(dateFilter !== 'All' ? dateFilter : todayIst) || { year: 2026, month: 11, day: 7 },
+    [dateFilter, todayIst],
+  )
+  const [viewMonth, setViewMonth] = useState(() => ({
+    year: anchorParts.year,
+    month: anchorParts.month,
+  }))
+
+  useEffect(() => {
+    if (dateFilter !== 'All') lastDateRef.current = dateFilter
+  }, [dateFilter])
+
+  useEffect(() => {
+    if (!open) return
+    const onPointerDown = (e) => {
+      if (rootRef.current && !rootRef.current.contains(e.target)) {
+        setOpen(false)
+      }
+    }
+    const onKeyDown = (e) => {
+      if (e.key === 'Escape') setOpen(false)
+    }
+    document.addEventListener('pointerdown', onPointerDown)
+    document.addEventListener('keydown', onKeyDown)
+    return () => {
+      document.removeEventListener('pointerdown', onPointerDown)
+      document.removeEventListener('keydown', onKeyDown)
+    }
+  }, [open])
+
+  const togglePopover = () => {
+    setOpen((prev) => {
+      const next = !prev
+      if (next) {
+        setViewMonth({ year: anchorParts.year, month: anchorParts.month })
+      }
+      return next
+    })
+  }
+
+  const stepMonth = (delta) => {
+    setViewMonth((prev) => {
+      const d = new Date(Date.UTC(prev.year, prev.month + delta, 1))
+      return { year: d.getUTCFullYear(), month: d.getUTCMonth() }
+    })
+  }
+
+  const prevGameDate = useMemo(() => {
+    if (!sortedDates.length) return null
+    if (dateFilter === 'All') {
+      const candidates = sortedDates.filter((d) => d <= todayIst)
+      return candidates.length ? candidates[candidates.length - 1] : sortedDates[0]
+    }
+    for (let i = sortedDates.length - 1; i >= 0; i--) {
+      if (sortedDates[i] < dateFilter) return sortedDates[i]
+    }
+    return null
+  }, [sortedDates, dateFilter, todayIst])
+
+  const nextGameDate = useMemo(() => {
+    if (!sortedDates.length) return null
+    if (dateFilter === 'All') {
+      const candidates = sortedDates.filter((d) => d >= todayIst)
+      return candidates.length ? candidates[0] : sortedDates[sortedDates.length - 1]
+    }
+    for (let i = 0; i < sortedDates.length; i++) {
+      if (sortedDates[i] > dateFilter) return sortedDates[i]
+    }
+    return null
+  }, [sortedDates, dateFilter, todayIst])
+
+  const triggerMeta = useMemo(() => formatCalendarTrigger(dateFilter), [dateFilter])
+  const monthLabel = useMemo(
+    () => formatMonthYear(viewMonth.year, viewMonth.month),
+    [viewMonth],
+  )
+
+  const calendarCells = useMemo(() => {
+    const firstDow = new Date(Date.UTC(viewMonth.year, viewMonth.month, 1)).getUTCDay()
+    const daysInMonth = new Date(Date.UTC(viewMonth.year, viewMonth.month + 1, 0)).getUTCDate()
+    const cells = []
+    for (let i = 0; i < firstDow; i++) {
+      cells.push({ empty: true, key: `empty-${i}` })
+    }
+    const mm = String(viewMonth.month + 1).padStart(2, '0')
+    for (let day = 1; day <= daysInMonth; day++) {
+      const dd = String(day).padStart(2, '0')
+      const dateKey = `${viewMonth.year}-${mm}-${dd}`
+      const count = gamesCountByDate[dateKey] || 0
+      cells.push({
+        empty: false,
+        key: dateKey,
+        day,
+        dateKey,
+        count,
+      })
+    }
+    return cells
+  }, [viewMonth, gamesCountByDate])
+
+  const handleJumpToday = () => {
+    const todayParts = parseDateKeyParts(todayIst)
+    if (todayParts) {
+      setViewMonth({ year: todayParts.year, month: todayParts.month })
+    }
+    onSelectDate(todayIst)
+    setOpen(false)
+  }
+
+  const handlePickDate = (dateKey) => {
+    onSelectDate(dateKey)
+    setOpen(false)
+  }
+
+  const handleToggleAllDates = () => {
+    setOpen(false)
+    if (dateFilter === 'All') {
+      onSelectDate(lastDateRef.current || todayIst)
+    } else {
+      onSelectDate('All')
+    }
+  }
+
+  const activeDayCount = dateFilter === 'All' ? null : (gamesCountByDate[dateFilter] || 0)
+
+  return (
+    <div className="cal-bar" ref={rootRef} aria-label="Schedule date navigation">
+      <div className="cal-nav-group">
+        <button
+          type="button"
+          className="cal-arrow-btn"
+          aria-label="Previous game day"
+          disabled={!prevGameDate}
+          onClick={() => prevGameDate && handlePickDate(prevGameDate)}
+        >
+          ‹
+        </button>
+
+        <button
+          type="button"
+          className={`cal-trigger-btn ${open ? 'is-open' : ''}`}
+          aria-expanded={open}
+          aria-haspopup="dialog"
+          onClick={togglePopover}
+        >
+          <span className="cal-trigger-text">
+            {triggerMeta
+              ? `${triggerMeta.monthYear} · ${triggerMeta.dayLabel}`
+              : `${formatMonthYear(anchorParts.year, anchorParts.month)} · All Dates`}
+          </span>
+          <svg className="cal-icon" width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+            <rect x="1.75" y="3" width="12.5" height="11.25" rx="2.2" stroke="currentColor" strokeWidth="1.4" />
+            <path d="M1.75 6.5H14.25" stroke="currentColor" strokeWidth="1.4" />
+            <path d="M5.25 1.5V3.75M10.75 1.5V3.75" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" />
+          </svg>
+        </button>
+
+        <button
+          type="button"
+          className="cal-arrow-btn"
+          aria-label="Next game day"
+          disabled={!nextGameDate}
+          onClick={() => nextGameDate && handlePickDate(nextGameDate)}
+        >
+          ›
+        </button>
+      </div>
+
+      <button
+        type="button"
+        className={`cal-all-btn ${dateFilter === 'All' ? 'is-active' : ''}`}
+        aria-pressed={dateFilter === 'All'}
+        onClick={handleToggleAllDates}
+      >
+        All Dates
+      </button>
+
+      {activeDayCount != null && (
+        <span className="cal-slate-badge">
+          {activeDayCount} {activeDayCount === 1 ? 'game' : 'games'}
+        </span>
+      )}
+
+      {open && (
+        <div className="cal-popover" role="dialog" aria-label="Monthly NBA schedule calendar">
+          <div className="cal-pop-head">
+            <div className="cal-pop-month-nav">
+              <button
+                type="button"
+                className="cal-pop-nav-btn"
+                aria-label="Previous month"
+                onClick={() => stepMonth(-1)}
+              >
+                ‹
+              </button>
+              <span className="cal-pop-month-title">{monthLabel}</span>
+              <button
+                type="button"
+                className="cal-pop-nav-btn"
+                aria-label="Next month"
+                onClick={() => stepMonth(1)}
+              >
+                ›
+              </button>
+            </div>
+            <button
+              type="button"
+              className="cal-today-btn"
+              onClick={handleJumpToday}
+            >
+              TODAY
+            </button>
+          </div>
+
+          <div className="cal-weekdays" aria-hidden="true">
+            {WEEKDAYS.map((wd) => (
+              <span key={wd} className="cal-weekday">{wd}</span>
+            ))}
+          </div>
+
+          <div className="cal-grid">
+            {calendarCells.map((cell) => {
+              if (cell.empty) {
+                return <div key={cell.key} className="cal-cell is-empty" aria-hidden="true" />
+              }
+              const isSelected = dateFilter === cell.dateKey
+              const isToday = todayIst === cell.dateKey
+              const hasGames = cell.count > 0
+              return (
+                <button
+                  key={cell.key}
+                  type="button"
+                  disabled={!hasGames}
+                  className={`cal-cell ${hasGames ? 'has-games' : 'is-disabled'} ${isSelected ? 'is-selected' : ''} ${isToday ? 'is-today' : ''}`}
+                  aria-label={`${cell.dateKey}, ${cell.count} ${cell.count === 1 ? 'game' : 'games'}`}
+                  aria-pressed={isSelected}
+                  onClick={() => handlePickDate(cell.dateKey)}
+                >
+                  <span className="cal-cell-day">{cell.day}</span>
+                  {hasGames && (
+                    <span className="cal-cell-count">
+                      {cell.count} {cell.count === 1 ? 'GAME' : 'GAMES'}
+                    </span>
+                  )}
+                </button>
+              )
+            })}
+          </div>
+        </div>
+      )}
+    </div>
   )
 }
 
@@ -543,7 +927,8 @@ function GameCard({ game, tag, index, spoilerFree, revealed, onReveal, onTag }) 
       ? 'In Progress'
       : `Live · Q${game.period}${game.clock ? ` · ${game.clock.replace('PT', '').replace('.0S', 's')}` : ''}`
   } else {
-    statusLine = `Starts at ${istTime(game.tipoffUtc)} IST`
+    const tipIst = istTime(game.tipoffUtc)
+    statusLine = tipIst ? `${tipIst} IST · Scheduled` : 'Scheduled'
   }
 
   const scoreCell = (team) => {
@@ -568,12 +953,35 @@ function GameCard({ game, tag, index, spoilerFree, revealed, onReveal, onTag }) 
     <article
       className="card game-card glass"
       style={{
-        '--i': index,
+        '--i': Math.min(index, 14),
         '--away-color': awayColor,
         '--home-color': homeColor,
       }}
     >
-      <span className="card-midcourt-line" aria-hidden="true" />
+      <svg
+        className="card-court-svg"
+        viewBox="0 0 500 360"
+        preserveAspectRatio="none"
+        stroke="#ffffff"
+        strokeWidth="2"
+        fill="none"
+        aria-hidden="true"
+      >
+        {/* Half-court line aligned on the exact 50/50 split */}
+        <line x1="250" y1="0" x2="250" y2="360" vectorEffect="non-scaling-stroke" />
+        {/* Center circle bisected by half-court line */}
+        <circle cx="250" cy="180" r="54" vectorEffect="non-scaling-stroke" />
+        {/* Left three-point arc extending past top & bottom edges */}
+        <path d="M 13.2 -4 A 186 186 0 0 1 13.2 364" vectorEffect="non-scaling-stroke" />
+        {/* Right three-point arc extending past top & bottom edges */}
+        <path d="M 486.8 -4 A 186 186 0 0 0 486.8 364" vectorEffect="non-scaling-stroke" />
+        {/* Left free-throw lane (key) & semicircle anchored flush to x = 0 */}
+        <path d="M 0 128 H 102 V 232 H 0" vectorEffect="non-scaling-stroke" />
+        <path d="M 102 128 A 52 52 0 0 1 102 232" vectorEffect="non-scaling-stroke" />
+        {/* Right free-throw lane (key) & semicircle anchored flush to x = 100% */}
+        <path d="M 500 128 H 398 V 232 H 500" vectorEffect="non-scaling-stroke" />
+        <path d="M 398 128 A 52 52 0 0 0 398 232" vectorEffect="non-scaling-stroke" />
+      </svg>
       <div className="card-head">
         <span className="date">{istLongDate(game.tipoffUtc)}</span>
         <span className={`status ${game.status}`}>{statusLine}</span>

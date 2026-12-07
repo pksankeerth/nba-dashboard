@@ -1,56 +1,63 @@
-// Data fetching.
+// Data fetching & IST formatting utilities.
 //
-// Primary source: our own Vercel serverless route GET /api/games
-// (api/games.js), which fetches the public NBA live scoreboard feed
-// server-side — bypassing browser CORS limits on cdn.nba.com — and
-// returns gameId, IST start time, status and point margin per game.
-//
-// Fallbacks (used under plain `vite dev`, where /api isn't running, or
-// if the route is down): direct browser fetch of the NBA feed, then
-// ESPN's CORS-open scoreboard.
+// Primary source: our own Vercel / Vite route GET /api/games (api/games.js),
+// which loads the complete NBA season schedule (scheduleLeagueV2.json)
+// overlaid with today's live scoreboard (todaysScoreboard_00.json) server-side,
+// bypassing browser CORS limits on cdn.nba.com.
 //
 // Games are normalised to a single shape and keyed by their unique NBA
 // gameId everywhere in the app, so a refresh upserts by gameId and can
-// never create duplicates or overwrite a saved watch-mode tag (tags live
-// in a separate localStorage map — see App.jsx).
+// never create duplicates or overwrite saved watch-mode tags.
 
+const SCHEDULE_URL =
+  'https://cdn.nba.com/static/json/staticData/scheduleLeagueV2.json'
 const SCOREBOARD_URL =
   'https://cdn.nba.com/static/json/liveData/scoreboard/todaysScoreboard_00.json'
 
-function team(t) {
-  if (!t) return { name: 'TBD', city: '', tricode: '???', fullName: 'TBD', score: null }
+function team(t, status) {
+  if (!t || (!t.teamName && !t.teamCity && !t.teamTricode)) {
+    return { name: 'TBD', city: '', tricode: 'TBD', fullName: 'TBD', score: null }
+  }
   const city = t.teamCity || ''
   const name = t.teamName || ''
+  const fullName = `${city} ${name}`.trim() || 'TBD'
   return {
-    name,
+    name: name || 'TBD',
     city,
-    tricode: t.teamTricode || '',
-    fullName: `${city} ${name}`.trim(),
-    score: typeof t.score === 'number' ? t.score : null,
+    tricode: t.teamTricode || 'TBD',
+    fullName,
+    score: status !== 'scheduled' && typeof t.score === 'number' ? t.score : null,
   }
 }
 
+function inferSchedulePeriod(status, statusText) {
+  if (status !== 'final') return 0
+  const m = String(statusText || '').match(/final\/(\d*)ot/i)
+  if (m) {
+    const otCount = m[1] ? Number(m[1]) : 1
+    return 4 + (Number.isFinite(otCount) && otCount > 0 ? otCount : 1)
+  }
+  return 4
+}
+
 export function normaliseNbaGame(g) {
-  const home = team(g.homeTeam)
-  const away = team(g.awayTeam)
   // gameStatus: 1 = scheduled, 2 = live, 3 = final
   const status = g.gameStatus === 3 ? 'final' : g.gameStatus === 2 ? 'live' : 'scheduled'
+  const statusText = g.gameStatusText || ''
   return {
     gameId: String(g.gameId),
     status,
-    statusText: g.gameStatusText || '',
-    period: g.period || 0,
+    statusText,
+    period: g.period || inferSchedulePeriod(status, statusText),
     clock: g.gameClock || '',
-    tipoffUtc: g.gameTimeUTC || null,
-    home,
-    away,
+    tipoffUtc: g.gameDateTimeUTC || g.gameTimeUTC || g.gameDateUTC || null,
+    home: team(g.homeTeam, status),
+    away: team(g.awayTeam, status),
     source: 'nba',
   }
 }
 
-// ESPN fallback (CORS-open) — used only if the NBA feed is unreachable
-// from the browser. gameIds are namespaced so they never collide with
-// real NBA gameIds in the cache / tag maps.
+// ESPN fallback (CORS-open) — used only if /api/games and NBA feeds are unreachable.
 async function fetchEspnFallback() {
   const res = await fetch(
     'https://site.api.espn.com/apis/site/v2/sports/basketball/nba/scoreboard',
@@ -63,16 +70,20 @@ async function fetchEspnFallback() {
     const homeC = competitors.find((c) => c.homeAway === 'home') || {}
     const awayC = competitors.find((c) => c.homeAway === 'away') || {}
     const state = e.status?.type?.state
+    const status = state === 'post' ? 'final' : state === 'in' ? 'live' : 'scheduled'
     const mk = (c) => ({
       name: c.team?.name || 'TBD',
       city: c.team?.location || '',
       tricode: c.team?.abbreviation || '',
       fullName: c.team?.displayName || 'TBD',
-      score: c.score != null && c.score !== '' ? Number(c.score) : null,
+      score:
+        status !== 'scheduled' && c.score != null && c.score !== ''
+          ? Number(c.score)
+          : null,
     })
     return {
       gameId: `espn-${e.id}`,
-      status: state === 'post' ? 'final' : state === 'in' ? 'live' : 'scheduled',
+      status,
       statusText: e.status?.type?.shortDetail || '',
       period: e.status?.period || 0,
       clock: e.status?.displayClock || '',
@@ -101,34 +112,60 @@ function normaliseApiGame(g) {
 
 async function fetchViaApi() {
   const res = await fetch('/api/games', { cache: 'no-store' })
-  if (!res.ok) throw new Error(`api/games failed: ${res.status}`)
+  const ct = res.headers.get('content-type') || ''
+  if (!res.ok || !ct.includes('application/json')) {
+    throw new Error(`api/games failed: ${res.status}`)
+  }
   const data = await res.json()
   if (!data.games?.length) throw new Error('api/games returned no games')
   return data.games.map(normaliseApiGame)
 }
 
-export async function fetchTodaysGames() {
+export async function fetchSeasonGames() {
   try {
     return await fetchViaApi()
   } catch (apiErr) {
     console.warn('/api/games unavailable, falling back to direct fetch:', apiErr)
   }
   try {
-    const res = await fetch(SCOREBOARD_URL, { cache: 'no-store' })
-    if (!res.ok) throw new Error(`NBA feed failed: ${res.status}`)
-    const data = await res.json()
-    const games = data?.scoreboard?.games || []
-    if (!games.length) throw new Error('NBA feed returned no games')
-    return games.map(normaliseNbaGame)
+    const [scheduleRes, todayRes] = await Promise.allSettled([
+      fetch(SCHEDULE_URL, { cache: 'no-store' }),
+      fetch(SCOREBOARD_URL, { cache: 'no-store' }),
+    ])
+    const byId = new Map()
+    if (scheduleRes.status === 'fulfilled' && scheduleRes.value.ok) {
+      const data = await scheduleRes.value.json()
+      const rawGames = (data?.leagueSchedule?.gameDates || []).flatMap((d) => d.games || [])
+      for (const g of rawGames) {
+        const norm = normaliseNbaGame(g)
+        byId.set(norm.gameId, norm)
+      }
+    }
+    if (todayRes.status === 'fulfilled' && todayRes.value.ok) {
+      const data = await todayRes.value.json()
+      for (const g of data?.scoreboard?.games || []) {
+        const norm = normaliseNbaGame(g)
+        byId.set(norm.gameId, norm)
+      }
+    }
+    if (byId.size > 0) return Array.from(byId.values())
+    throw new Error('Direct NBA feeds returned no games')
   } catch (err) {
-    console.warn('NBA feed unavailable, using ESPN fallback:', err)
+    console.warn('NBA feeds unavailable, using ESPN fallback:', err)
     return fetchEspnFallback()
   }
 }
 
+export const fetchTodaysGames = fetchSeasonGames
+
 export function nbaComUrl(game) {
   if (game.source === 'espn') return 'https://www.nba.com/games'
-  const slug = `${game.away.tricode.toLowerCase()}-vs-${game.home.tricode.toLowerCase()}-${game.gameId}`
+  const awayTri = game.away?.tricode
+  const homeTri = game.home?.tricode
+  if (!awayTri || !homeTri || awayTri === 'TBD' || homeTri === 'TBD') {
+    return `https://www.nba.com/game/${game.gameId}`
+  }
+  const slug = `${awayTri.toLowerCase()}-vs-${homeTri.toLowerCase()}-${game.gameId}`
   return `https://www.nba.com/game/${slug}`
 }
 
@@ -163,6 +200,12 @@ const istLongFmt = new Intl.DateTimeFormat('en-IN', {
 const ytDateFmt = new Intl.DateTimeFormat('en-US', {
   timeZone: 'Asia/Kolkata', month: 'long', day: 'numeric', year: 'numeric',
 })
+const calMonthFmt = new Intl.DateTimeFormat('en-US', {
+  timeZone: 'UTC', month: 'long', year: 'numeric',
+})
+const calWeekdayFmt = new Intl.DateTimeFormat('en-US', { timeZone: 'UTC', weekday: 'short' })
+const calDayNumFmt = new Intl.DateTimeFormat('en-US', { timeZone: 'UTC', day: 'numeric' })
+const calShortMonthFmt = new Intl.DateTimeFormat('en-US', { timeZone: 'UTC', month: 'short' })
 
 export function istDateKey(iso) {
   if (!iso) return 'unknown'
@@ -183,6 +226,23 @@ export function youtubeDateLabel(iso) {
   if (!iso) return ''
   const d = new Date(iso)
   return Number.isNaN(d.getTime()) ? '' : ytDateFmt.format(d)
+}
+export function formatCalendarTrigger(dateKey) {
+  if (!dateKey || dateKey === 'All') return null
+  const d = new Date(`${dateKey}T12:00:00Z`)
+  if (Number.isNaN(d.getTime())) return null
+  return {
+    monthYear: calMonthFmt.format(d),
+    dayLabel: `${calWeekdayFmt.format(d)}, ${calDayNumFmt.format(d)} ${calShortMonthFmt.format(d)}`,
+  }
+}
+export function formatMonthYear(year, month) {
+  return calMonthFmt.format(new Date(Date.UTC(year, month, 1)))
+}
+export function parseDateKeyParts(dateKey) {
+  const m = String(dateKey || '').match(/^(\d{4})-(\d{2})-(\d{2})$/)
+  if (!m) return null
+  return { year: Number(m[1]), month: Number(m[2]) - 1, day: Number(m[3]) }
 }
 
 // Primary signature broadcast colors for all 30 NBA teams (crisp white #F8FAFC
@@ -220,7 +280,6 @@ export const NBA_TEAM_COLORS = {
   WAS: '#F8FAFC', // Washington Wizards
 }
 
-// ESPN / alternate tricode aliases mapped to standard 3-letter NBA tricodes.
 const TRICODE_ALIASES = {
   BRK: 'BKN',
   CHO: 'CHA',
